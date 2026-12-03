@@ -1,0 +1,175 @@
+package com.nuvio.tv.balootv.ajustes
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.balootv.catalogo.ConfigCatalogo
+import com.nuvio.tv.balootv.catalogo.Plataforma
+import com.nuvio.tv.balootv.cuenta.ClaveServicio
+import com.nuvio.tv.balootv.cuenta.CuentaServicio
+import com.nuvio.tv.balootv.cuenta.Servicio
+import com.nuvio.tv.balootv.cuenta.EstadoServicio
+import com.nuvio.tv.balootv.cuenta.PasoTrakt
+import com.nuvio.tv.balootv.cuenta.VinculoTrakt
+import com.nuvio.tv.balootv.cuenta.VinculoTorbox
+import com.nuvio.tv.data.local.PlayerSettingsDataStore
+import com.nuvio.tv.data.local.StreamAutoPlayMode
+import com.nuvio.tv.data.local.TraktAuthDataStore
+import com.nuvio.tv.data.repository.TraktAuthService
+import com.nuvio.tv.data.repository.TraktProgressService
+import com.nuvio.tv.domain.repository.AddonRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+
+/** Estado y acciones de la pantalla de Ajustes de BalooTV. */
+@HiltViewModel
+class AjustesBalooTVViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val reproductor: PlayerSettingsDataStore,
+    trakt: TraktAuthDataStore,
+    private val sesionTrakt: TraktAuthService,
+    private val claveServicio: ClaveServicio,
+    private val vinculo: VinculoTorbox,
+    private val plataformas: AlmacenPlataformas,
+    addons: AddonRepository,
+    private val progresoTrakt: TraktProgressService,
+) : ViewModel() {
+
+    /** Cómo está la cuenta de cada servicio activo; null mientras se comprueba. */
+    private val estados = MutableStateFlow<Map<Servicio, EstadoServicio?>>(emptyMap())
+    private val http = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build()
+    private val vinculador = Vinculador(viewModelScope, vinculo, http, claveServicio::poner)
+
+    /** La vinculación de otra cuenta o servicio en curso; null si no se está vinculando. */
+    val vinculacion: StateFlow<Vinculacion?> = vinculador.estado
+
+    /** Los addons instalados, para contar las fuentes. */
+    private val instalados = addons.getInstalledAddons().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val entrada: StateFlow<EntradaAjustes?> = combine(reproductor.playerSettings, trakt.state, combine(claveServicio.servicios, estados, ::Pair), plataformas.ids, instalados) { p, t, (servicios, estado), ids, ad ->
+        EntradaAjustes(
+            usuarioTrakt = t.username?.takeIf { t.isAuthenticated },
+            modo = p.streamAutoPlayMode,
+            tamanoSubtitulos = p.subtitleStyle.size,
+            alturaSubtitulos = p.subtitleStyle.verticalOffset,
+            servicios = servicios,
+            estados = estado,
+            plataformasActivas = PlataformasPreferidas.activas(ids, ConfigCatalogo.plataformas).size,
+            fuentesEnUso = ResumenAddons.fuentesEnUso(ad),
+            version = BuildConfig.VERSION_NAME,
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** Plataformas con su estado (activa o no), en el orden elegido; las inactivas al final. */
+    val plataformasConEstado: StateFlow<List<Pair<Plataforma, Boolean>>> = plataformas.ids.map { ids ->
+        val activas = PlataformasPreferidas.activas(ids, ConfigCatalogo.plataformas)
+        activas.map { it to true } + ConfigCatalogo.plataformas.filterNot { it in activas }.map { it to false }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        comprobarServicio()
+    }
+
+    private var comprobando: Job? = null
+
+    /** Comprueba a la vez la cuenta de cada servicio activo. */
+    fun comprobarServicio() {
+        comprobando?.cancel()
+        comprobando = viewModelScope.launch {
+            val activos = claveServicio.actuales().activos
+            estados.value = activos.associate { it.servicio to null }
+            activos.forEach { c ->
+                launch {
+                    val e = CuentaServicio(http, c, BuildConfig.VERSION_NAME).estado()
+                    estados.value = estados.value + (c.servicio to e)
+                }
+            }
+        }
+    }
+
+    /** Vincula [servicio] (o le cambia la clave) y, cuando la cuenta vale, lo añade a la lista con sus fuentes. */
+    fun vincular(servicio: Servicio) = vinculador.vincular(servicio) { comprobarServicio() }
+
+    /** Sube (-1) o baja (+1) [servicio] un puesto en la prioridad. */
+    fun mover(servicio: Servicio, paso: Int) = viewModelScope.launch { claveServicio.mover(servicio, paso) }
+
+    /** Quita [servicio] y sus fuentes. */
+    fun quitar(servicio: Servicio) = viewModelScope.launch {
+        vinculador.cancelar()
+        claveServicio.quitar(servicio)
+        estados.value = estados.value - servicio
+    }
+
+    fun cancelarVinculo() {
+        vinculador.cancelar()
+        vinculandoTrakt?.cancel()
+        vinculacionTrakt.value = null
+    }
+
+    /** La vinculación de Trakt en curso (código a la vista); null si no se está vinculando. */
+    val vinculacionTrakt = MutableStateFlow<PasoTrakt?>(null)
+    private var vinculandoTrakt: Job? = null
+
+    /** Pide un código a Trakt y lo enseña aquí mismo, sin pasar por la pantalla heredada «Seguimiento». */
+    fun vincularTrakt() {
+        vinculandoTrakt?.cancel()
+        vinculandoTrakt = viewModelScope.launch {
+            VinculoTrakt(sesionTrakt::startDeviceAuth, sesionTrakt::pollDeviceToken).vincular().collect { p ->
+                vinculacionTrakt.value = p
+                if (p is PasoTrakt.Hecho) progresoTrakt.refreshNow()
+            }
+        }
+    }
+
+    fun elegirModo(manual: Boolean) = viewModelScope.launch {
+        reproductor.setStreamAutoPlayMode(if (manual) StreamAutoPlayMode.MANUAL else StreamAutoPlayMode.BALOOTV)
+    }
+
+    fun elegirTamano(t: TamanoSubtitulos) = viewModelScope.launch { reproductor.setSubtitleSize(t.valor) }
+
+    fun elegirAltura(a: AlturaSubtitulos) = viewModelScope.launch { reproductor.setSubtitleVerticalOffset(a.valor) }
+
+    /** Activa o desactiva una plataforma; nunca deja el catálogo sin ninguna. */
+    fun alternarPlataforma(p: Plataforma) = viewModelScope.launch {
+        val actuales = PlataformasPreferidas.activas(plataformas.ids.value, ConfigCatalogo.plataformas).map { it.id }
+        val nuevas = if (p.id in actuales) actuales - p.id else actuales + p.id
+        if (nuevas.isNotEmpty()) plataformas.guardar(nuevas)
+    }
+
+    /** Sube una plataforma activa un puesto (su logo gana a las de debajo). */
+    fun subirPlataforma(p: Plataforma) = viewModelScope.launch {
+        val actuales = PlataformasPreferidas.activas(plataformas.ids.value, ConfigCatalogo.plataformas).map { it.id }.toMutableList()
+        val i = actuales.indexOf(p.id)
+        if (i > 0) {
+            actuales[i] = actuales[i - 1]
+            actuales[i - 1] = p.id
+            plataformas.guardar(actuales)
+        }
+    }
+
+    /** Vacía la caché (TMDB, imágenes): la próxima vez todo se pide de nuevo. */
+    /** Revoca el token en Trakt y borra la sesión. */
+    fun desconectarTrakt(hecho: () -> Unit) = viewModelScope.launch {
+        sesionTrakt.revokeAndLogout()
+        hecho()
+    }
+
+    fun borrarCache(hecho: () -> Unit) = viewModelScope.launch {
+        withContext(Dispatchers.IO) { context.cacheDir.listFiles()?.forEach { it.deleteRecursively() } }
+        hecho()
+    }
+}
