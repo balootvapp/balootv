@@ -1,0 +1,420 @@
+package com.nuvio.tv.balootv.catalogo
+
+import android.content.Context
+import com.nuvio.tv.data.remote.api.TraktApi
+import com.nuvio.tv.data.repository.TraktAuthService
+import com.nuvio.tv.domain.model.Addon
+import com.nuvio.tv.domain.model.AddonResource
+import com.nuvio.tv.domain.model.CatalogDescriptor
+import com.nuvio.tv.domain.model.CatalogExtra
+import com.nuvio.tv.domain.model.CatalogRow
+import com.nuvio.tv.domain.model.ContentType
+import com.nuvio.tv.domain.model.InsigniaPlataforma
+import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.domain.model.PosterShape
+import dagger.hilt.EntryPoint
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import javax.inject.Singleton
+
+/** Una fila de una pestaña y cómo seguirla ([CatalogoBalooTV.mas]); [siguiente] null si ya no hay más. */
+data class FilaPestana(val fila: CatalogRow, val siguiente: Siguiente?)
+
+/** Cómo seguir una fila: la próxima página de TMDB (null si no hay más) y lo ya pedido que aún no ha salido en ella. */
+class Siguiente internal constructor(internal val pagina: Int?, internal val reserva: List<Titulo>)
+
+/**
+ * Addon de catálogo de BalooTV, dentro de la app (como los servidores de NuvioTV): las filas de Películas, Series y
+ * Anime y la búsqueda en castellano, desde TMDB, «Lo más visto» desde Trakt ([FuenteMasVisto]) y las de Anime desde
+ * AniList ([FuenteAnime]), con TMDB y Trakt de respaldo.
+ * Los títulos llevan id `tmdb:<id>`; la ficha ya sabe convertirlo a IMDb.
+ */
+class CatalogoBalooTV(
+    private val tmdb: FuenteTmdb,
+    private val hoy: () -> LocalDate = LocalDate::now,
+    /** El modo avanzado de Ajustes (apagado en las pruebas que no lo tocan). */
+    private val ajustes: () -> AjustesCatalogo = { AjustesCatalogo() },
+    private val masVisto: FuenteMasVisto = FuenteMasVisto.NINGUNA,
+    /** Las filas de Anime de AniList; sin ella (o si no llega), su respaldo de TMDB y Trakt. */
+    private val anime: FuenteAnime = FuenteAnime.NINGUNA,
+    /** Los carteles en castellano o en inglés del anime; sin ellos, el de TMDB (que en el anime suele ser el japonés). */
+    val carteles: CartelesAnime? = null,
+) {
+
+    val addon: Addon = Addon(
+        id = ADDON_ID,
+        name = "BalooTV",
+        version = "1",
+        description = "Catálogo de España",
+        logo = null,
+        baseUrl = BASE_URL,
+        // Todas las filas se pueden pedir por id; ninguna sale en el Inicio, que es de ideas de Trakt (balootv.inicio).
+        catalogs = ConfigCatalogo.filas.map { fila ->
+            CatalogDescriptor(
+                type = contenido(fila.tipo),
+                id = fila.id,
+                name = fila.titulo,
+                extra = listOf(CatalogExtra(name = "skip")),
+                showInHome = false,
+                hasExplicitShowInHome = true,
+            )
+        } + listOf(
+            busqueda(BUSCAR_PELICULAS, ContentType.MOVIE, "Películas"),
+            busqueda(BUSCAR_SERIES, ContentType.SERIES, "Series"),
+        ),
+        types = listOf(ContentType.MOVIE, ContentType.SERIES),
+        resources = listOf(AddonResource(name = "catalog", types = emptyList(), idPrefixes = null)),
+    )
+
+    /**
+     * Una pestaña entera ([Portada]): sus filas a la vez, sin repetidos hacia abajo en las de arriba y sin las vacías.
+     * Con [plataformaId], las filas de TMDB se filtran por ella y «Lo más visto del mes» no sale (no se puede filtrar).
+     */
+    suspend fun portada(portada: Portada, plataformaId: Int?, conAjustes: AjustesCatalogo? = null): List<CatalogRow> =
+        pestana(portada, plataformaId, conAjustes).map { it.fila }
+
+    /**
+     * Como [portada], y con lo que hace falta para seguir cada fila ([mas]). Las filas de una lista cerrada (AniList, lo
+     * más visto de Trakt) salen enteras; las de TMDB, con [POR_PAGINA] y lo demás para cuando el foco se acerque al final.
+     */
+    suspend fun pestana(portada: Portada, plataformaId: Int?, conAjustes: AjustesCatalogo? = null): List<FilaPestana> = coroutineScope {
+        val a = conAjustes ?: ajustes()
+        val elegida = plataforma(plataformaId)
+        val leidos = async { carteles?.cargar() }
+        val pedidas = ConfigCatalogo.filas(portada, a).map { f ->
+            async { f to runCatching { titulos(f, 0, elegida, a, if (f.sinRepetir) CON_MARGEN else POR_PAGINA) }.getOrNull() }
+        }.awaitAll()
+        leidos.await()
+        val porId = pedidas.associate { (f, p) -> f.id to p }
+        val enteras = pedidas.filter { (_, p) -> p?.cerrada == true }.map { (f, _) -> f.id }.toSet()
+        ReglasPortada.sinRepetidos(pedidas.map { (f, p) -> f to p?.titulos.orEmpty() }, POR_PAGINA, enteras)
+            .filter { (_, t) -> t.isNotEmpty() }
+            .map { (f, t) ->
+                val p = porId[f.id]
+                val enFila = t.mapTo(HashSet()) { it.tmdbId }
+                // Lo pedido que no ha cabido (o que ya sale arriba) se guarda: al seguir la fila sale primero, si no se repite.
+                val reserva = p?.titulos.orEmpty().filter { it.tmdbId !in enFila }
+                val siguiente = Siguiente(p?.siguiente, reserva).takeIf { it.pagina != null || it.reserva.isNotEmpty() }
+                FilaPestana(fila(f, t, elegida, 1, siguiente != null), siguiente)
+            }
+    }
+
+    /**
+     * Más títulos de una fila de una pestaña, cuando el foco se acerca a su final: primero lo ya pedido que no cupo y, si
+     * no basta, las páginas siguientes de TMDB, con los mismos filtros y sin lo que ya enseña la fila ni, si es de las que
+     * no repiten, lo que enseñan las otras [otras] que tampoco repiten. Como mucho [TOPE_FILA] títulos por fila.
+     * Devuelve la fila alargada; null si TMDB falla y no ha llegado nada (se puede volver a pedir).
+     */
+    suspend fun mas(fila: FilaPestana, otras: List<CatalogRow>, plataformaId: Int?, conAjustes: AjustesCatalogo? = null): FilaPestana? {
+        val sigue = fila.siguiente ?: return fila
+        val f = ConfigCatalogo.filas.firstOrNull { it.id == fila.fila.catalogId } ?: return fila.copy(siguiente = null)
+        val a = conAjustes ?: ajustes()
+        val elegida = plataforma(plataformaId)
+        val ocupados = fila.fila.items.mapTo(HashSet()) { it.id }
+        if (f.sinRepetir) {
+            val tambien = ConfigCatalogo.filas.filter { it.sinRepetir }.map { it.id }.toSet()
+            otras.filter { it.catalogId != f.id && it.catalogId in tambien && it.type == fila.fila.type }
+                .forEach { o -> o.items.forEach { ocupados += it.id } }
+        }
+        val nuevos = ArrayList<Titulo>()
+        fun anadir(titulos: List<Titulo>) = titulos.forEach { t -> if (ocupados.add("tmdb:${t.tmdbId}")) nuevos += t }
+        anadir(sigue.reserva)
+        var pagina = sigue.pagina
+        var pedidas = 0
+        // Hasta tener una tanda; si los filtros lo quitan todo, unas páginas más, para no dejar el foco esperando al final.
+        while (pagina != null && (nuevos.size < POR_TANDA && pedidas < PAGINAS_POR_TANDA || nuevos.isEmpty() && pedidas < PAGINAS_SIN_NADA)) {
+            val r = paginaTmdb(f, pagina, elegida, a) ?: if (nuevos.isEmpty()) return null else break
+            pedidas++
+            anadir(r.titulos)
+            pagina = if (r.hayMas) pagina + 1 else null
+        }
+        val caben = (TOPE_FILA - fila.fila.items.size).coerceAtLeast(0)
+        val anadidos = nuevos.take(caben)
+        if (Portada.ANIME in f.portadas) carteles?.pedirLuego(anadidos)
+        val llena = fila.fila.items.size + anadidos.size >= TOPE_FILA
+        val siguiente = Siguiente(pagina, emptyList()).takeIf { pagina != null && !llena }
+        val items = fila.fila.items + anadidos.map { vista(it, elegida.takeUnless { f.sinPlataformas }) }
+        return FilaPestana(fila.fila.copy(items = items, hasMore = siguiente != null), siguiente)
+    }
+
+    /** Una página de una fila o de una búsqueda. Si TMDB no responde, la fila sale vacía y sin más páginas. */
+    suspend fun fila(catalogId: String, tipo: String, skip: Int, extra: Map<String, String>, conAjustes: AjustesCatalogo? = null): CatalogRow {
+        val ajustes = conAjustes ?: ajustes()
+        if (catalogId == BUSCAR_PELICULAS || catalogId == BUSCAR_SERIES) return buscar(catalogId, skip, extra["search"].orEmpty())
+        // Un id de una fila que ya no existe (las de antes de la 1.1.10) sale vacía, sin romper nada.
+        val fila = ConfigCatalogo.filas.firstOrNull { it.id == catalogId } ?: return vacia(catalogId, catalogId, tipo, skip)
+        val pagina = skip / POR_PAGINA + 1
+        val elegida = plataforma(extra["plataforma"]?.toIntOrNull())
+        val r = titulos(fila, pagina - 1, elegida, ajustes, POR_PAGINA)
+        carteles?.cargar()
+        return fila(fila, r.titulos, elegida, pagina, r.hayMas)
+    }
+
+    private fun plataforma(id: Int?): Plataforma? = id?.let { ConfigCatalogo.plataformas.firstOrNull { p -> p.id == it } }
+
+    /**
+     * Lo que da una fuente para una fila: [siguiente] es la próxima página de TMDB (null si no hay más) y [cerrada], que
+     * es una lista entera (AniList, Trakt) sin más páginas.
+     */
+    private class Pagina(val titulos: List<Titulo>, val hayMas: Boolean, val siguiente: Int? = null, val cerrada: Boolean = false)
+
+    /**
+     * Los [cuantos] títulos de la página [indice] (desde 0) de [fila]: en Anime, de AniList si llega; de Trakt si es «Lo
+     * más visto»; si no, de las páginas de TMDB que hagan falta (20 por página). Fuera lo que no está en castellano y, en
+     * Series, el anime.
+     */
+    private suspend fun titulos(fila: Fila, indice: Int, elegida: Plataforma?, ajustes: AjustesCatalogo, cuantos: Int): Pagina =
+        deFuente(fila, indice, elegida, ajustes, cuantos).also { p ->
+            // Los carteles del anime se buscan por detrás; esta vez sale lo ya sabido y, si no, el de siempre.
+            if (Portada.ANIME in fila.portadas) carteles?.pedirLuego(p.titulos)
+        }
+
+    private suspend fun deFuente(fila: Fila, indice: Int, elegida: Plataforma?, ajustes: AjustesCatalogo, cuantos: Int): Pagina {
+        val enAnime = Portada.ANIME in fila.portadas
+        // Las listas cerradas (AniList, Trakt) salen enteras, hasta el tope; no tienen más páginas.
+        fila.aniList?.let { lista ->
+            if (indice > 0) return Pagina(emptyList(), false)
+            anime.lista(lista)?.takeIf { it.isNotEmpty() }?.let { return Pagina(it.take(TOPE_FILA), false, cerrada = true) }
+        }
+        if (fila.masVisto) {
+            if ((elegida != null && !fila.sinPlataformas) || indice > 0) return Pagina(emptyList(), false)
+            if (enAnime) return Pagina(masVisto.animeDelMes().orEmpty().take(TOPE_FILA), false, cerrada = true)
+            val digital = ConfigCatalogo.sinEstrenoDigital(fila, ajustes)
+            val lista = masVisto.delMes(fila.tipo).orEmpty().filter { !digital || it.estrenoDigital == true }
+            return Pagina(lista.take(TOPE_FILA), false, cerrada = true)
+        }
+        val porPagina = (cuantos + TMDB_POR_PAGINA - 1) / TMDB_POR_PAGINA
+        val primera = indice * porPagina + 1
+        return coroutineScope {
+            // «De esta temporada» sin AniList pone delante lo más visto de anime de Trakt que se emite ahora.
+            val deTrakt = if (fila.temporadaAnime) async { masVisto.animeDelMes() } else null
+            val paginas = (primera until primera + porPagina).map { n -> async { paginaTmdb(fila, n, elegida, ajustes) } }.awaitAll()
+            val titulos = paginas.flatMap { it?.titulos.orEmpty() }.distinctBy { it.tmdbId }
+            val resultado = if (deTrakt != null) ReglasPortada.temporadaAnime(deTrakt.await(), titulos, hoy()) else titulos
+            val hayMas = paginas.last()?.hayMas ?: false
+            Pagina(resultado.take(cuantos), hayMas, siguiente = if (hayMas) primera + porPagina else null)
+        }
+    }
+
+    private class PaginaTmdb(val titulos: List<Titulo>, val hayMas: Boolean)
+
+    /**
+     * La página [n] de TMDB de una fila, ya filtrada: fuera lo que no está en castellano y, en Series, el anime. [hayMas]
+     * mira la página sin filtrar (TMDB da 20 mientras tiene más). null si TMDB falla.
+     */
+    private suspend fun paginaTmdb(fila: Fila, n: Int, elegida: Plataforma?, ajustes: AjustesCatalogo): PaginaTmdb? {
+        val enAnime = Portada.ANIME in fila.portadas
+        val r = tmdb.descubrir(fila.tipo, ConfigCatalogo.parametros(fila, elegida, n, hoy(), ajustes)) ?: return null
+        val todos = if (fila.sinPlataformas) sinJapones(fila, n, ajustes, r) else r
+        val titulos = todos.filter { ReglasPortada.enCastellano(it) && (enAnime || !(fila.tipo == TipoFila.SERIE && ReglasPortada.esAnime(it))) }
+        return PaginaTmdb(titulos, r.size >= TMDB_POR_PAGINA)
+    }
+
+    private fun fila(fila: Fila, titulos: List<Titulo>, elegida: Plataforma?, pagina: Int, hayMas: Boolean) = CatalogRow(
+        addonId = ADDON_ID,
+        addonName = addon.name,
+        addonBaseUrl = BASE_URL,
+        catalogId = fila.id,
+        catalogName = fila.titulo,
+        type = contenido(fila.tipo),
+        // Con una plataforma elegida, su logo ya viene puesto; sin ella, lo busca cada cartel (LogosDePlataforma), poco a
+        // poco y guardado, para no frenar la fila.
+        items = titulos.map { vista(it, elegida.takeUnless { fila.sinPlataformas }) },
+        hasMore = hayMas,
+        currentPage = pagina - 1,
+        supportsSkip = true,
+        skipStep = POR_PAGINA,
+        nextSkip = pagina * POR_PAGINA,
+    )
+
+    /**
+     * Anime sin traducción española: TMDB devuelve el título japonés. Se pide la misma página en inglés (una
+     * consulta más, con la misma caché) y se usa ese título solo para los que vienen en japonés.
+     */
+    private suspend fun sinJapones(fila: Fila, pagina: Int, ajustes: AjustesCatalogo, titulos: List<Titulo>): List<Titulo> {
+        if (titulos.none { TituloEspanol.esJapones(it.nombre) }) return titulos
+        val parametros = ConfigCatalogo.parametros(fila, null, pagina, hoy(), ajustes) + ("language" to "en-US")
+        val enIngles = tmdb.descubrir(fila.tipo, parametros).orEmpty().associate { it.tmdbId to it.nombre }
+        return titulos.map { t -> t.copy(nombre = TituloEspanol.elegir(t.nombre, enIngles[t.tmdbId])) }
+    }
+
+    private suspend fun buscar(catalogId: String, skip: Int, texto: String): CatalogRow {
+        val tipo = if (catalogId == BUSCAR_SERIES) TipoFila.SERIE else TipoFila.PELICULA
+        val pagina = skip / TMDB_POR_PAGINA + 1
+        val encontrados = tmdb.buscar(tipo, texto, pagina).orEmpty()
+        // TMDB ordena por parecido del título; lo útil en la tele es lo conocido primero, y sin cartel no sirve.
+        val titulos = encontrados.filter { it.poster != null }.sortedByDescending { it.popularidad ?: 0.0 }
+        return CatalogRow(
+            addonId = ADDON_ID,
+            addonName = addon.name,
+            addonBaseUrl = BASE_URL,
+            catalogId = catalogId,
+            catalogName = if (tipo == TipoFila.SERIE) "Series" else "Películas",
+            type = contenido(tipo),
+            items = titulos.map { vista(it, null) },
+            hasMore = encontrados.size >= TMDB_POR_PAGINA,
+            currentPage = pagina - 1,
+            supportsSkip = true,
+            skipStep = TMDB_POR_PAGINA,
+            nextSkip = pagina * TMDB_POR_PAGINA,
+            extraArgs = mapOf("search" to texto),
+        )
+    }
+
+    private fun vacia(catalogId: String, nombre: String, tipo: String, skip: Int) = CatalogRow(
+        addonId = ADDON_ID, addonName = addon.name, addonBaseUrl = BASE_URL, catalogId = catalogId,
+        catalogName = nombre, type = ContentType.fromString(tipo), items = emptyList(), hasMore = false,
+        nextSkip = skip,
+    )
+
+    private fun vista(t: Titulo, plataforma: Plataforma?) = MetaPreview(
+        id = "tmdb:${t.tmdbId}",
+        type = contenido(t.tipo),
+        name = t.nombre,
+        poster = (carteles?.ruta(t.tipo, t.tmdbId) ?: t.poster)?.let { "$IMAGENES/w342$it" },
+        posterShape = PosterShape.POSTER,
+        background = t.fondo?.let { "$IMAGENES/w1280$it" },
+        logo = null,
+        description = t.sinopsis,
+        releaseInfo = t.fecha?.take(4),
+        // La nota de TMDB no se muestra: la que se enseña es la de IMDb, al enfocar (NotaImdb).
+        imdbRating = null,
+        // Solo se marca la animación (género 16 de TMDB): con el idioma original basta para separar el anime.
+        genres = if (16 in t.generos) listOf("Animación") else emptyList(),
+        language = t.idiomaOriginal,
+        released = t.fecha,
+        voteCount = t.votos,
+        plataforma = plataforma?.let { InsigniaPlataforma(it.nombre, "$IMAGENES/w92${it.logo}") },
+    )
+
+    private fun busqueda(id: String, tipo: ContentType, nombre: String) = CatalogDescriptor(
+        type = tipo,
+        id = id,
+        name = nombre,
+        extra = listOf(CatalogExtra(name = "search", isRequired = true), CatalogExtra(name = "skip")),
+    )
+
+    private fun contenido(tipo: TipoFila) = if (tipo == TipoFila.SERIE) ContentType.SERIES else ContentType.MOVIE
+
+    companion object {
+        const val BASE_URL = "balootv://catalogo"
+        const val ADDON_ID = "balootv.catalogo"
+        const val BUSCAR_PELICULAS = "buscar-peliculas"
+        const val BUSCAR_SERIES = "buscar-series"
+        /** Títulos que enseña cada fila. */
+        const val POR_PAGINA = 40
+        /** Lo que se pide a las filas de arriba para que, al quitar los repetidos, no se queden cortas. */
+        const val CON_MARGEN = 60
+        /** Lo que se le pide a Trakt de lo más visto del mes, de cada tipo. */
+        const val MAS_VISTO_TRAKT = 60
+        /**
+         * Tope de títulos de una fila de una pestaña, por seguridad: la fila solo compone lo que está en pantalla, pero
+         * cada título guardado ocupa memoria y TMDB tiene cientos de páginas.
+         */
+        const val TOPE_FILA = 200
+        /** Lo que se añade a una fila cada vez que el foco se acerca a su final (una página de TMDB). */
+        const val POR_TANDA = 20
+        /** Páginas de TMDB que se piden como mucho por tanda; si los filtros lo quitan todo, hasta [PAGINAS_SIN_NADA]. */
+        private const val PAGINAS_POR_TANDA = 2
+        private const val PAGINAS_SIN_NADA = 5
+        private const val TMDB_POR_PAGINA = 20
+        const val IMAGENES = "https://image.tmdb.org/t/p"
+
+        fun esPropio(baseUrl: String?): Boolean = baseUrl?.trimEnd('/') == BASE_URL
+    }
+}
+
+/** Para los carteles de cualquier pantalla (Inicio, Mi lista, la cabecera): el cartel elegido del anime. */
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface CatalogoEntryPoint {
+    fun catalogo(): CatalogoBalooTV
+}
+
+/**
+ * El cartel de un título de cualquier pantalla: el elegido para el anime ([CartelesAnime]) si ya se sabe y el título
+ * tiene id `tmdb:`; si no, [cartel].
+ */
+fun cartelElegido(carteles: CartelesAnime?, id: String, esSerie: Boolean, cartel: String?): String? {
+    val tmdbId = id.takeIf { it.startsWith("tmdb:") }?.removePrefix("tmdb:")?.substringBefore(':')?.toIntOrNull() ?: return cartel
+    val ruta = carteles?.ruta(if (esSerie) TipoFila.SERIE else TipoFila.PELICULA, tmdbId) ?: return cartel
+    return "${CatalogoBalooTV.IMAGENES}/w342$ruta"
+}
+
+@Module
+@InstallIn(SingletonComponent::class)
+object ModuloCatalogoBalooTV {
+    @Provides
+    @Singleton
+    fun catalogo(
+        @ApplicationContext context: Context,
+        avanzado: com.nuvio.tv.balootv.ajustes.AlmacenAvanzado,
+        trakt: TraktApi,
+        auth: TraktAuthService,
+    ): CatalogoBalooTV {
+        val tmdb = ClienteTmdbCatalogo.deLaApp(context)
+        val madrid = ZoneId.of("Europe/Madrid")
+        val masVisto = MasVistoMes(
+            deTrakt = { tipo ->
+                auth.executePublicRequest {
+                    trakt.getMostWatched(if (tipo == TipoFila.PELICULA) "movies" else "shows", "monthly", CatalogoBalooTV.MAS_VISTO_TRAKT)
+                }?.takeIf { it.isSuccessful }?.body()?.mapNotNull { (it.movie?.ids ?: it.show?.ids)?.tmdb }
+            },
+            tmdb = tmdb,
+            fichero = File(context.filesDir, "balootv_mas_visto.json"),
+            deTraktAnime = {
+                auth.executePublicRequest {
+                    trakt.getMostWatched("shows", "monthly", CatalogoBalooTV.MAS_VISTO_TRAKT, genres = "anime")
+                }?.takeIf { it.isSuccessful }?.body()?.mapNotNull { it.show?.ids?.tmdb }
+            },
+            hoy = { LocalDate.now(madrid) },
+        )
+        // Las consultas por detrás del anime (cruce con AniList y carteles) van de una en una, todas en el mismo turno.
+        val turno = Semaphore(1)
+        val carteles = CartelesAnime(tmdb, context.filesDir, { LocalDate.now(madrid) }, turno)
+        val aniList = AniListAnime(
+            pedir = pedirAniList(),
+            tmdb = tmdb,
+            carpeta = context.filesDir,
+            hoy = { LocalDate.now(madrid) },
+            busquedas = turno,
+            alPreparar = carteles::pedirLuego,
+        )
+        return CatalogoBalooTV(tmdb, ajustes = avanzado::actuales, masVisto = masVisto, anime = aniList, carteles = carteles)
+    }
+
+    /** El POST a AniList: sin clave ni cuenta, y con un User-Agent de la app sin nada del usuario. */
+    private fun pedirAniList(): suspend (String) -> String? {
+        val http = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build()
+        val json = "application/json".toMediaType()
+        return { cuerpo ->
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val peticion = Request.Builder().url(ConsultaAniList.URL)
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "BalooTV")
+                        .post(cuerpo.toRequestBody(json))
+                        .build()
+                    http.newCall(peticion).execute().use { r -> r.body?.string()?.takeIf { r.isSuccessful } }
+                }.getOrNull()
+            }
+        }
+    }
+}
