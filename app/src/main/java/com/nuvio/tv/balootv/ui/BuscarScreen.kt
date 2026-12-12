@@ -1,0 +1,525 @@
+package com.nuvio.tv.balootv.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.tv.material3.Border
+import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Icon
+import androidx.tv.material3.Surface
+import com.nuvio.tv.balootv.catalogo.CatalogoBalooTV
+import com.nuvio.tv.balootv.iconos.Simbolo
+import com.nuvio.tv.balootv.ui.acciones.ObjetivoAccion
+import com.nuvio.tv.balootv.ui.acciones.rememberMenuTitulo
+import com.nuvio.tv.balootv.ui.componentes.EscalaTv
+import com.nuvio.tv.balootv.ui.componentes.FilaCarteles
+import com.nuvio.tv.balootv.ui.componentes.Icono
+import com.nuvio.tv.balootv.ui.componentes.RecordarAlSalir
+import com.nuvio.tv.balootv.ui.componentes.Text
+import com.nuvio.tv.balootv.ui.componentes.VueltaFoco
+import com.nuvio.tv.balootv.ui.componentes.tamanoIcono
+import com.nuvio.tv.balootv.ui.movimiento.ConRitmo
+import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.ui.theme.InterFamily
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import javax.inject.Inject
+
+/** Busca en TMDB en castellano (catálogo de BalooTV) mientras se escribe; ver [MotorBusqueda]. */
+@HiltViewModel
+class BuscarViewModel @Inject constructor(
+    catalogo: CatalogoBalooTV,
+    almacen: com.nuvio.tv.balootv.ajustes.AlmacenAvanzado,
+) : ViewModel() {
+    private val motor = MotorBusqueda(viewModelScope, { series, texto -> catalogo.buscarTitulos(series, texto) })
+    val estado: StateFlow<EstadoBusqueda> = motor.estado
+
+    /** Ajustes › Teclado del buscador: se escribe con el teclado de Android en vez del propio. */
+    val tecladoAndroid: StateFlow<Boolean> = almacen.tecladoAndroid
+
+    /** El resultado abierto, para devolverle el foco al volver de la ficha. */
+    val vuelta = VueltaFoco()
+
+    fun pulsar(tecla: String) = escribir(TecladoQwerty.pulsar(estado.value.texto, tecla))
+
+    fun escribir(texto: String) = motor.escribir(texto)
+}
+
+private val PILDORA = RoundedCornerShape(20.dp)
+private val TECLA = RoundedCornerShape(6.dp)
+/** Teclas de 52 × 60 px en la tele, con la letra en Cuerpo (29 px): las diez columnas caben en un tercio de la pantalla. */
+private val ANCHO_TECLA = 26.dp
+private val ALTO_TECLA = 30.dp
+private val HUECO_TECLA = 4.dp
+/** Ancho de la columna izquierda (lo escrito, el teclado y las sugerencias): 296 dp, el 31 % de la pantalla. */
+private val ANCHO_COLUMNA = ANCHO_TECLA * TecladoQwerty.COLUMNAS + HUECO_TECLA * (TecladoQwerty.COLUMNAS - 1)
+private val MARGEN_IZQUIERDO = 28.dp
+private val MARGEN_ARRIBA = 22.dp
+/**
+ * Carteles de 80 × 120 dp: con ellos, las filas de Películas, Series y Anime (162 dp cada una) caben las tres a la vez
+ * en los 540 dp de alto.
+ */
+private val ANCHO_CARTEL_BUSCAR = 80.dp
+/** Del teclado al primer cartel de cada fila. */
+private val MARGEN_RESULTADOS = 26.dp
+/** Letras que caben en la barra. */
+private const val MAX_BARRA = 30
+
+/** Dónde estuvo el foco por última vez, para no perderlo cuando cambia lo que hay debajo. */
+private enum class Zona { TECLADO, SUGERENCIAS, RESULTADOS, BARRA }
+
+/**
+ * Buscar: a la izquierda, en una columna estrecha, lo escrito, el teclado propio y debajo unas sugerencias de títulos
+ * ([Sugerencias], de lo que ya ha llegado); a la derecha, los resultados mientras se escribe, en filas de carteles
+ * pequeños, Películas, Series y Anime en ese orden y las tres a la vista. Derecha desde el borde del teclado o desde
+ * una sugerencia pasa a los resultados (a la fila de la que se salió); Izquierda desde los resultados vuelve a la
+ * última tecla, y Atrás también. Una sugerencia rellena la búsqueda con su título.
+ *
+ * Con el teclado de Android (Ajustes › Teclado del buscador), la misma columna sin el teclado propio: la barra y las
+ * sugerencias. OK convierte la barra en un campo de texto y abre el del sistema.
+ */
+@Composable
+fun BuscarScreen(onVolver: () -> Unit, onAbrir: (MetaPreview) -> Unit, viewModel: BuscarViewModel = hiltViewModel()) {
+    val estado by viewModel.estado.collectAsState()
+    val tecladoAndroid by viewModel.tecladoAndroid.collectAsState()
+    val barra = remember { FocusRequester() }
+    val focosTeclas = remember { TecladoQwerty.teclas.associate { it.texto to FocusRequester() } }
+    val focosSugerencias = remember { List(Sugerencias.MAXIMO) { FocusRequester() } }
+    val focosFilas = remember { listOf(Resultados.PELICULAS, Resultados.SERIES, Resultados.ANIME).associateWith { FocusRequester() } }
+    val lista = rememberLazyListState()
+    // La barra hecha campo de texto para el teclado de Android (solo mientras se escribe: ver CampoAndroid).
+    var editando by remember { mutableStateOf(false) }
+    // La última tecla enfocada y la última fila de resultados, para volver a ellas (también al volver de una ficha).
+    var ultima by rememberSaveable { mutableStateOf("q") }
+    var filaActual by rememberSaveable { mutableStateOf<String?>(null) }
+    var zona by remember { mutableStateOf(Zona.TECLADO) }
+    var sugerenciaActual by remember { mutableIntStateOf(0) }
+    var hayFoco by remember { mutableStateOf(false) }
+    val sugerencias = remember(estado.peliculas, estado.series, estado.texto) {
+        Sugerencias.de(estado.peliculas, estado.series, estado.texto)
+    }
+
+    fun alTeclado(): Boolean = runCatching {
+        if (viewModel.tecladoAndroid.value) barra.requestFocus() else focosTeclas.getValue(ultima).requestFocus()
+    }.getOrDefault(false)
+
+    fun aResultados(): Boolean {
+        val secciones = viewModel.estado.value.grupos.map { it.first }
+        val fila = filaActual?.takeIf { it in secciones } ?: secciones.firstOrNull() ?: return false
+        return runCatching { focosFilas.getValue(fila).requestFocus() }.getOrDefault(false)
+    }
+
+    BackHandler(onBack = onVolver)
+    // Atrás desde los resultados o las sugerencias vuelve al teclado; desde el teclado, sale.
+    BackHandler(enabled = zona == Zona.RESULTADOS || zona == Zona.SUGERENCIAS) { alTeclado() }
+    RecordarAlSalir(viewModel.vuelta)
+    LaunchedEffect(Unit) {
+        if (!viewModel.vuelta.activa) {
+            withFrameNanos { }
+            alTeclado()
+        }
+        // Al volver de una ficha, si el resultado ya no está, el foco va al teclado.
+        delay(700)
+        if (!hayFoco) alTeclado()
+    }
+    // Si las sugerencias encogen bajo el foco (se ha elegido una, o ha llegado otra respuesta), el foco pasa a la última
+    // que queda, o al teclado si no queda ninguna: que nunca se quede sin sitio.
+    LaunchedEffect(sugerencias) {
+        withFrameNanos { }
+        if (hayFoco || zona != Zona.SUGERENCIAS) return@LaunchedEffect
+        if (sugerencias.isEmpty()) alTeclado()
+        else runCatching { focosSugerencias[minOf(sugerenciaActual, sugerencias.lastIndex)].requestFocus() }
+    }
+
+    ConRitmo(Modifier.fillMaxSize().onFocusChanged { hayFoco = it.hasFocus }) {
+        Row(Modifier.fillMaxSize().padding(top = MARGEN_ARRIBA)) {
+            Column(
+                Modifier.padding(start = MARGEN_IZQUIERDO).width(ANCHO_COLUMNA)
+                    .focusProperties {
+                        // Desde los resultados solo se entra por la izquierda, y se cae en la última tecla (no en la
+                        // que quede a la altura de la fila); por arriba o por abajo, no se entra.
+                        onEnter = {
+                            when (requestedFocusDirection) {
+                                FocusDirection.Left -> alTeclado()
+                                FocusDirection.Enter -> Unit
+                                else -> cancelFocusChange()
+                            }
+                        }
+                    }
+                    .focusGroup(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val campo = Modifier.fillMaxWidth().focusRequester(barra).onFocusChanged { if (it.hasFocus) zona = Zona.BARRA }
+                when {
+                    !tecladoAndroid -> Campo(estado.texto)
+                    editando -> CampoAndroid(estado.texto, viewModel::escribir, onFin = { editando = false }, onBuscar = ::aResultados, campo)
+                    else -> Barra(estado.texto, campo) { editando = true }
+                }
+                if (!tecladoAndroid) {
+                    Teclado(
+                        focosTeclas, ultima,
+                        onFoco = { ultima = it; zona = Zona.TECLADO },
+                        onPulsar = viewModel::pulsar,
+                        abajo = { if (sugerencias.isNotEmpty()) focosSugerencias[0] else FocusRequester.Cancel },
+                    )
+                }
+                ListaSugerencias(
+                    sugerencias, focosSugerencias,
+                    onFoco = { sugerenciaActual = it; zona = Zona.SUGERENCIAS },
+                    onElegir = { titulo ->
+                        viewModel.escribir(titulo)
+                        // El título elegido pasa a ser la primera sugerencia: el foco va con él.
+                        runCatching { focosSugerencias[0].requestFocus() }
+                    },
+                )
+            }
+            ListaResultados(
+                estado, viewModel, onAbrir, lista, focosFilas,
+                onFila = { filaActual = it; zona = Zona.RESULTADOS },
+                entrar = ::aResultados,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+/** Lo escrito con el teclado propio, sobre el teclado (no se enfoca: se escribe con las teclas). */
+@Composable
+private fun Campo(texto: String) {
+    Box(
+        Modifier.fillMaxWidth()
+            .background(Color(0x9928282C), PILDORA)
+            .border(BorderStroke(0.5.dp, Color.White.copy(alpha = 0.2f)), PILDORA),
+    ) {
+        ContenidoBarra { TextoBarra(texto, "Películas, series y anime") }
+    }
+}
+
+@Composable
+private fun TextoBarra(texto: String, vacio: String) {
+    // Lo último escrito se ve siempre: si no cabe, se corta por el principio.
+    Text(
+        when {
+            texto.isEmpty() -> vacio
+            texto.length > MAX_BARRA -> "…" + texto.takeLast(MAX_BARRA - 1)
+            else -> texto
+        },
+        fontSize = EscalaTv.LLAMADA, fontWeight = FontWeight.Medium, maxLines = 1,
+        color = if (texto.isEmpty()) Color.White.copy(alpha = 0.45f) else Color.White,
+    )
+}
+
+/** La barra con el teclado de Android: enseña lo escrito y OK la convierte en campo de texto ([CampoAndroid]). */
+@Composable
+private fun Barra(texto: String, modifier: Modifier, onOk: () -> Unit) {
+    var enfocada by remember { mutableStateOf(false) }
+    Surface(
+        onClick = onOk,
+        modifier = modifier.onFocusChanged { enfocada = it.isFocused },
+        shape = ClickableSurfaceDefaults.shape(PILDORA),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = Color(0x9928282C), contentColor = Color.White,
+            focusedContainerColor = Color.White.copy(alpha = 0.16f), focusedContentColor = Color.White,
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(0.5.dp, Color.White.copy(alpha = 0.2f)), shape = PILDORA),
+            focusedBorder = Border(BorderStroke(1.5.dp, Color.White.copy(alpha = 0.9f)), shape = PILDORA),
+        ),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+    ) {
+        ContenidoBarra { TextoBarra(texto, if (enfocada) "Pulsa OK para escribir" else "Películas, series y anime") }
+    }
+}
+
+@Composable
+private fun ContenidoBarra(contenido: @Composable () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(Icons.Default.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(13.dp))
+        Box(Modifier.weight(1f)) { contenido() }
+    }
+}
+
+private fun esOk(k: Key) = k == Key.DirectionCenter || k == Key.Enter || k == Key.NumPadEnter
+
+/**
+ * Las teclas de [TecladoQwerty], con el foco movido según sus filas y columnas. A la derecha de la última columna, los
+ * resultados (los busca la pantalla); bajo la última fila, la primera sugerencia ([abajo]). Mantener OK en borrar
+ * sigue borrando.
+ */
+@Composable
+private fun Teclado(
+    focos: Map<String, FocusRequester>, ultima: String, onFoco: (String) -> Unit, onPulsar: (String) -> Unit,
+    abajo: () -> FocusRequester,
+) {
+    // La columna que lleva el foco al subir y bajar (ver TecladoQwerty.columnaEn).
+    var columna by remember { mutableIntStateOf(TecladoQwerty.teclas.first { it.texto == ultima }.columna) }
+    Column(verticalArrangement = Arrangement.spacedBy(HUECO_TECLA)) {
+        for (f in 0 until TecladoQwerty.numeroFilas) {
+            Row(horizontalArrangement = Arrangement.spacedBy(HUECO_TECLA)) {
+                for (t in TecladoQwerty.teclas.filter { it.fila == f }) {
+                    Tecla(
+                        t, focos, columna, abajo,
+                        onFoco = { columna = TecladoQwerty.columnaEn(t, columna); onFoco(t.texto) },
+                        onPulsar = onPulsar,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Tecla(
+    t: TecladoQwerty.Tecla, focos: Map<String, FocusRequester>, columna: Int, abajo: () -> FocusRequester,
+    onFoco: () -> Unit, onPulsar: (String) -> Unit,
+) {
+    fun ir(d: TecladoQwerty.Direccion) = TecladoQwerty.vecina(t, d, columna)?.let { focos.getValue(it.texto) }
+    val ancho = ANCHO_TECLA * t.ancho + HUECO_TECLA * (t.ancho - 1)
+    val numero = t.texto.length == 1 && t.texto[0].isDigit()
+    Surface(
+        onClick = { onPulsar(t.texto) },
+        modifier = Modifier
+            .focusRequester(focos.getValue(t.texto))
+            .onFocusChanged { if (it.isFocused) onFoco() }
+            .focusProperties {
+                up = ir(TecladoQwerty.Direccion.ARRIBA) ?: FocusRequester.Cancel
+                down = ir(TecladoQwerty.Direccion.ABAJO) ?: abajo()
+                left = ir(TecladoQwerty.Direccion.IZQUIERDA) ?: FocusRequester.Cancel
+                // Fuera del teclado por la derecha, a los resultados: la pantalla lleva a la fila de la que se salió.
+                right = ir(TecladoQwerty.Direccion.DERECHA) ?: FocusRequester.Default
+            }
+            .then(
+                if (t.texto != TecladoQwerty.BORRAR) Modifier else Modifier.onPreviewKeyEvent { e ->
+                    // OK mantenido llega repetido: cada repetición borra una letra más.
+                    val repetido = esOk(e.key) && e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount > 0
+                    if (repetido) onPulsar(TecladoQwerty.BORRAR)
+                    repetido
+                },
+            )
+            .size(ancho, ALTO_TECLA),
+        shape = ClickableSurfaceDefaults.shape(TECLA),
+        colors = ClickableSurfaceDefaults.colors(
+            containerColor = Color.White.copy(alpha = if (numero) 0.07f else 0.11f),
+            contentColor = Color.White.copy(alpha = if (numero) 0.8f else 0.92f),
+            focusedContainerColor = Color.White, focusedContentColor = Color.Black,
+        ),
+        // Las anchas crecen menos: ninguna crece más que el hueco que la separa de la de al lado.
+        scale = ClickableSurfaceDefaults.scale(focusedScale = minOf(1.1f, 1f + HUECO_TECLA.value * 2 / ancho.value)),
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            when (t.texto) {
+                TecladoQwerty.BORRAR -> Icono(Simbolo.BORRAR, tamanoIcono(EscalaTv.CUERPO), descripcion = "Borrar")
+                TecladoQwerty.ESPACIO -> Icono(Simbolo.ESPACIO, tamanoIcono(EscalaTv.CUERPO), descripcion = "Espacio")
+                TecladoQwerty.BORRAR_TODO -> Text("Borrar todo", fontSize = EscalaTv.PIE_1, fontWeight = FontWeight.SemiBold)
+                else -> Text(t.texto, fontSize = EscalaTv.CUERPO, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/**
+ * Las sugerencias, en texto, una por línea. El foco va por posición (la primera, la segunda…), así que cuando cambian
+ * los títulos se queda donde estaba. Derecha pasa a los resultados; Arriba desde la primera, al teclado.
+ */
+@Composable
+private fun ListaSugerencias(
+    sugerencias: List<String>, focos: List<FocusRequester>, onFoco: (Int) -> Unit, onElegir: (String) -> Unit,
+) {
+    Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        sugerencias.forEachIndexed { i, titulo ->
+            Surface(
+                onClick = { onElegir(titulo) },
+                modifier = Modifier.fillMaxWidth()
+                    .focusRequester(focos[i])
+                    .onFocusChanged { if (it.isFocused) onFoco(i) }
+                    .focusProperties {
+                        left = FocusRequester.Cancel
+                        if (i == sugerencias.lastIndex) down = FocusRequester.Cancel
+                    },
+                shape = ClickableSurfaceDefaults.shape(TECLA),
+                colors = ClickableSurfaceDefaults.colors(
+                    containerColor = Color.Transparent, contentColor = Color.White.copy(alpha = 0.7f),
+                    focusedContainerColor = Color.White, focusedContentColor = Color.Black,
+                ),
+                scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+            ) {
+                Text(
+                    titulo, Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    fontSize = EscalaTv.CUERPO, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * La barra hecha campo de texto, con el teclado de Android. Solo existe mientras se escribe: se crea al pulsar OK en
+ * la barra, pide el foco y abre el teclado del sistema, y al perder el foco vuelve a ser la barra ([onFin]). Así,
+ * volver a la barra con el mando no abre el teclado (un campo de texto lo abría al enfocarse y se cerraba después:
+ * asomaba y se escondía). «Buscar» en el teclado lo cierra y pasa a los resultados ([onBuscar]), igual que Derecha al
+ * final de lo escrito.
+ */
+@Composable
+private fun CampoAndroid(texto: String, onTexto: (String) -> Unit, onFin: () -> Unit, onBuscar: () -> Boolean, modifier: Modifier) {
+    val teclado = LocalSoftwareKeyboardController.current
+    val foco = LocalFocusManager.current
+    val propio = remember { FocusRequester() }
+    var tuvoFoco by remember { mutableStateOf(false) }
+    var valor by remember { mutableStateOf(TextFieldValue(texto, TextRange(texto.length))) }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { propio.requestFocus() }
+        teclado?.show()
+    }
+    BasicTextField(
+        value = valor,
+        onValueChange = { valor = it; onTexto(it.text) },
+        singleLine = true,
+        textStyle = TextStyle(color = Color.White, fontSize = EscalaTv.LLAMADA, fontWeight = FontWeight.Medium, fontFamily = InterFamily),
+        cursorBrush = SolidColor(Color.White),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+        keyboardActions = KeyboardActions(onSearch = { teclado?.hide(); onBuscar() }),
+        modifier = modifier
+            .focusRequester(propio)
+            .onFocusChanged { if (it.isFocused) tuvoFoco = true else if (tuvoFoco) onFin() }
+            .onPreviewKeyEvent { e ->
+                // OK con el teclado cerrado (se cerró con Atrás) lo vuelve a abrir.
+                val ok = esOk(e.key)
+                if (ok && e.type == KeyEventType.KeyDown) teclado?.show()
+                // Derecha al final de lo escrito pasa a los resultados (antes, mueve el cursor).
+                val derecha = e.key == Key.DirectionRight && valor.selection.collapsed && valor.selection.end == valor.text.length
+                if (derecha && e.type == KeyEventType.KeyDown) onBuscar()
+                // El campo se queda Arriba y Abajo para mover el cursor (en una línea no hace nada): se pasan al foco,
+                // o no se llegaría a las sugerencias.
+                val vertical = when (e.key) {
+                    Key.DirectionDown -> FocusDirection.Down
+                    Key.DirectionUp -> FocusDirection.Up
+                    else -> null
+                }
+                if (vertical != null && e.type == KeyEventType.KeyDown) foco.moveFocus(vertical)
+                ok || derecha || vertical != null
+            }
+            .background(Color.White.copy(alpha = 0.16f), PILDORA)
+            .border(1.5.dp, Color.White.copy(alpha = 0.9f), PILDORA),
+        decorationBox = { interior ->
+            ContenidoBarra {
+                if (valor.text.isEmpty()) Text("Películas, series y anime", fontSize = EscalaTv.LLAMADA, color = Color.White.copy(alpha = 0.4f))
+                interior()
+            }
+        },
+    )
+}
+
+/**
+ * Los resultados en orden fijo, con carteles pequeños para que se vean las tres secciones a la vez. Solo se entra por
+ * la derecha (desde el teclado o una sugerencia): [entrar] lleva a la fila de la que se salió. Si cambian las
+ * secciones y el foco no está en ellas, la lista vuelve arriba.
+ */
+@Composable
+private fun ListaResultados(
+    estado: EstadoBusqueda, viewModel: BuscarViewModel, onAbrir: (MetaPreview) -> Unit,
+    lista: LazyListState, focosFilas: Map<String, FocusRequester>, onFila: (String) -> Unit, entrar: () -> Boolean,
+    modifier: Modifier,
+) {
+    val abrirMenu = rememberMenuTitulo()
+    var conFoco by remember { mutableStateOf(false) }
+    val secciones = estado.grupos.map { it.first }
+    LaunchedEffect(secciones) { if (!conFoco) lista.requestScrollToItem(0) }
+    Box(
+        modifier.fillMaxSize()
+            .focusProperties {
+                onEnter = {
+                    when (requestedFocusDirection) {
+                        FocusDirection.Right -> if (!entrar()) cancelFocusChange()
+                        FocusDirection.Enter -> Unit
+                        else -> cancelFocusChange()
+                    }
+                }
+            }
+            .focusGroup(),
+    ) {
+        LazyColumn(
+            Modifier.fillMaxSize().onFocusChanged { conFoco = it.hasFocus },
+            state = lista, contentPadding = PaddingValues(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            itemsIndexed(estado.grupos, key = { _, it -> it.first }) { _, (titulo, items) ->
+                FilaCarteles(
+                    titulo, items, onFoco = {},
+                    onClick = { viewModel.vuelta.abrir(titulo, it.id); onAbrir(it) },
+                    modifier = Modifier.focusRequester(focosFilas.getValue(titulo)).onFocusChanged { if (it.hasFocus) onFila(titulo) },
+                    onMantener = { abrirMenu(ObjetivoAccion.de(it)) },
+                    idAlVolver = viewModel.vuelta.en(titulo), onVuelto = viewModel.vuelta::cumplida,
+                    anchoCartel = ANCHO_CARTEL_BUSCAR, margen = MARGEN_RESULTADOS,
+                )
+            }
+        }
+        if (estado.sinResultados) Text(
+            "Sin resultados para «${estado.texto.trim()}»",
+            Modifier.fillMaxWidth().padding(top = 60.dp), color = Color.White.copy(alpha = 0.6f), fontSize = EscalaTv.CUERPO, textAlign = TextAlign.Center,
+        )
+    }
+}

@@ -1,0 +1,82 @@
+package com.nuvio.tv.ui.screens.player
+
+import com.nuvio.tv.balootv.reproductor.EleccionSubtitulos
+import com.nuvio.tv.balootv.reproductor.SubtitulosAlRetroceder
+import com.nuvio.tv.balootv.reproductor.SubtitulosCastellano
+import kotlinx.coroutines.flow.update
+
+// BalooTV: al retroceder para repetir una frase, subtítulos completos en castellano hasta volver al punto de partida,
+// como en tvOS. El cambio de pista va en el mismo paso que el salto, que ya recarga: no añade espera.
+
+/** Se llama justo antes de buscar hacia atrás de [desdeMs] a [aMs]. */
+internal fun PlayerRuntimeController.subtitulosAlRetroceder(desdeMs: Long, aMs: Long) {
+    // Con mpv la posición tarda en llegar tras el salto y el tramo se cerraba nada más abrirse.
+    if (isUsingMpvEngine()) return
+    val state = _uiState.value
+    val opciones = SubtitulosCastellano.opciones(state.subtitleTracks, state.addonSubtitles)
+    val actual = SubtitulosCastellano.eleccion(
+        opciones, state.subtitleTracks, state.selectedSubtitleTrackIndex, conAddon = state.selectedAddonSubtitle != null,
+    )
+    val anterior = tramoSubtitulos
+    val completos = opciones.completoInterno
+    val nuevo = SubtitulosAlRetroceder.alRetroceder(desdeMs, aMs, actual, hayCompletos = completos != null, tramo = anterior)
+    tramoSubtitulos = nuevo
+    when {
+        anterior == null && nuevo != null && completos != null -> ponerPistaSubtitulos(completos.index)
+        anterior != null && nuevo == null -> dejarSubtitulosComoAntes(anterior)
+    }
+}
+
+/** En cada lectura de la posición: al llegar al punto de partida, se deja lo que había. */
+internal fun PlayerRuntimeController.vigilarTramoSubtitulos(posicionMs: Long) {
+    val tramo = tramoSubtitulos ?: return
+    if (!SubtitulosAlRetroceder.terminado(posicionMs, tramo)) return
+    tramoSubtitulos = null
+    dejarSubtitulosComoAntes(tramo)
+}
+
+private fun PlayerRuntimeController.dejarSubtitulosComoAntes(tramo: SubtitulosAlRetroceder.Tramo) {
+    val state = _uiState.value
+    val forzados = SubtitulosCastellano.opciones(state.subtitleTracks, state.addonSubtitles).forzados
+    if (tramo.antes == EleccionSubtitulos.FORZADOS && forzados != null) {
+        ponerPistaSubtitulos(forzados.index)
+    } else {
+        disableSubtitles()
+        _uiState.update { it.copy(selectedSubtitleTrackIndex = -1, selectedAddonSubtitle = null) }
+    }
+}
+
+/**
+ * Tras elegir otro audio en el panel ([indiceAudio]): con audio que no es castellano, los completos en castellano; al
+ * volver al castellano, los forzados (`SubtitulosCastellano.alCambiarAudio`). No se guarda como preferencia.
+ */
+internal fun PlayerRuntimeController.subtitulosAlCambiarAudio(indiceAudio: Int, indiceAntes: Int) {
+    val state = _uiState.value
+    val pista = state.audioTracks.firstOrNull { it.index == indiceAudio } ?: return
+    val textoFuente = listOfNotNull(state.currentStreamName, state.currentStreamUrl).joinToString(" / ")
+    val castellano = com.nuvio.tv.balootv.fuentes.AudioCastellano.esCastellano(pista.language, pista.name, textoFuente)
+    // De castellano a castellano (5.1 a estéreo), o entre dos que no lo son, los subtítulos que hubiera siguen igual.
+    val antes = state.audioTracks.firstOrNull { it.index == indiceAntes }
+    if (antes != null && com.nuvio.tv.balootv.fuentes.AudioCastellano.esCastellano(antes.language, antes.name, textoFuente) == castellano) return
+    val opciones = SubtitulosCastellano.opciones(state.subtitleTracks, state.addonSubtitles)
+    val actual = SubtitulosCastellano.eleccion(
+        opciones, state.subtitleTracks, state.selectedSubtitleTrackIndex, conAddon = state.selectedAddonSubtitle != null,
+    )
+    val nueva = SubtitulosCastellano.alCambiarAudio(castellano, actual, opciones, aMano = subtitulosAMano) ?: return
+    android.util.Log.i("BalooTV/Subtitulos", "audio ${pista.language} castellano=$castellano: $actual → $nueva")
+    tramoSubtitulos = null
+    when (nueva) {
+        EleccionSubtitulos.FORZADOS -> opciones.forzados?.let { ponerPistaSubtitulos(it.index) }
+        EleccionSubtitulos.CASTELLANO -> opciones.completoInterno?.let { ponerPistaSubtitulos(it.index) }
+            ?: opciones.completoExterno?.let { selectAddonSubtitle(it) }
+        EleccionSubtitulos.DESACTIVADOS -> {
+            disableSubtitles()
+            _uiState.update { it.copy(selectedSubtitleTrackIndex = -1, selectedAddonSubtitle = null) }
+        }
+    }
+}
+
+private fun PlayerRuntimeController.ponerPistaSubtitulos(indice: Int) {
+    selectSubtitleTrack(indice)
+    _uiState.update { it.copy(selectedSubtitleTrackIndex = indice, selectedAddonSubtitle = null) }
+}

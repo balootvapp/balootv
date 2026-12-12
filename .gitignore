@@ -1,0 +1,35 @@
+# Gradle, Kotlin y Android Studio
+.gradle/
+.kotlin/
+/build
+**/build/
+# …salvo el paquete de código que se llama «build»
+!app/src/**/java/**/core/build/
+!app/src/**/java/**/core/build/*.kt
+/captures
+.externalNativeBuild
+.cxx
+*.iml
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+
+# Claves y firma: viven en local.properties
+local.properties
+local.dev.properties
+# Lista de orígenes configurable al compilar (opcional; ver app/build.gradle.kts)
+origenes.local.txt
+*.jks
+*.keystore
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Herramienta heredada de NuvioTV para el perfil de referencia (sin adaptar)
+/scripts/perf_baseline.sh
+/.idea/
