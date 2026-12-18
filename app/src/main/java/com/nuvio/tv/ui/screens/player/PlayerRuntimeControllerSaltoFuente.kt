@@ -1,0 +1,454 @@
+package com.nuvio.tv.ui.screens.player
+
+import android.os.SystemClock
+import com.nuvio.tv.balootv.fuentes.Candidato
+import com.nuvio.tv.balootv.fuentes.LineasFuente
+import com.nuvio.tv.balootv.fuentes.Puntuado
+import com.nuvio.tv.balootv.reproductor.SaltoFuente
+import com.nuvio.tv.core.network.NetworkResult
+import com.nuvio.tv.data.local.StreamAutoPlayMode
+import com.nuvio.tv.domain.model.AddonStreams
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+// BalooTV (spec F4 §3): si la fuente falla al abrir o se corta al principio, se prueba sola la siguiente buena
+// con un aviso discreto, sin volver a la lista.
+
+private const val AVISO_MS = 5_000L
+private const val BUSQUEDA_MS = 20_000L
+private const val TAG_SALTO = "BalooTV/Salto"
+
+internal val PlayerRuntimeController.modoBalooTV: Boolean
+    get() = streamAutoPlayModeSetting == StreamAutoPlayMode.BALOOTV
+
+/** Al empezar a cargar una fuente: si a los 20 s no hay imagen, se salta. El reloj solo se reinicia con otra URL. */
+internal fun PlayerRuntimeController.vigilarPrimeraImagen(url: String) {
+    if (urlPrimeraImagen != url) {
+        urlPrimeraImagen = url
+        primeraImagenEnMs = 0L
+        dvReintentadaPorHevc = null
+    }
+    decodificadorVideo = null
+    vigilanciaImagenJob?.cancel()
+    vigilarArranque(url)
+    // El modo se mira al cumplirse el plazo: al abrir el reproductor los ajustes pueden no haber llegado aún.
+    vigilanciaImagenJob = scope.launch {
+        delay(SaltoFuente.SIN_IMAGEN_MS)
+        if (!modoBalooTV) return@launch
+        android.util.Log.i(TAG_SALTO, "sin imagen a los ${SaltoFuente.SIN_IMAGEN_MS / 1000} s: primeraImagen=$hasRenderedFirstFrame pausa=$userPausedManually")
+        if (hasRenderedFirstFrame || userPausedManually) return@launch
+        // Un Dolby Vision 8 con datos cargados se prueba antes por HEVC con la misma fuente.
+        if (reintentarDolbyVisionPorHevc(url, plazoAgotado = true, desdeArranque = false)) return@launch
+        intentarSaltoDeFuente(mensajeError = null, fallo = SaltoFuente.fallo(null, hayRed()))
+    }
+}
+
+/**
+ * Dolby Vision 8 sin imagen con su decodificador (ver [com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen]): se
+ * vuelve a abrir la misma fuente desde el mismo punto por HEVC, sin salto ni fallo apuntado. true si se reintenta o
+ * se salta. Si ya se reintentó y por HEVC sigue sin imagen con datos cargados, se salta de fuente sin esperar al plazo
+ * general; si no se puede saltar, o aún no hay datos, se olvida la prueba y sigue lo de siempre (false).
+ */
+internal fun PlayerRuntimeController.reintentarDolbyVisionPorHevc(url: String, plazoAgotado: Boolean, desdeArranque: Boolean): Boolean {
+    if (currentStreamUrl != url) return false
+    val memoria = com.nuvio.tv.balootv.reproductor.MemoriaDolbyVision.deLaApp(context)
+    val clave = com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen.clave(currentVideoTrackCodecs, currentVideoTrackWidth, currentVideoTrackHeight)
+    val decodificador = decodificadorVideo
+    val player = _exoPlayer
+    val msConDatos = if (dvDatosDesdeMs == 0L) -1L else SystemClock.elapsedRealtime() - dvDatosDesdeMs
+    val yaReintentada = dvReintentadaPorHevc == url
+    val veredicto = com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen.evaluar(
+        clave = clave,
+        decodificadorDv = decodificador != null && esDecodificadorDolbyVision(decodificador),
+        yaReintentada = yaReintentada,
+        primeraImagen = hasRenderedFirstFrame,
+        hayError = _uiState.value.error != null || player?.playerError != null,
+        msConDatos = msConDatos,
+        plazoAgotado = plazoAgotado,
+    )
+    // Por HEVC tampoco: se salta ya, una sola vez (la prueba se olvida al saltar). Si no se puede saltar, sigue lo de siempre.
+    if (veredicto == com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen.Veredicto.SALTAR && memoria.enPrueba != null) {
+        android.util.Log.i(
+            TAG_DOLBY_VISION,
+            "por HEVC tampoco hay imagen (${memoria.enPrueba}, ${msConDatos / 1000} s con datos cargados): no se recuerda y se salta ya"
+        )
+        memoria.descartar()
+        return intentarSaltoDeFuente(mensajeError = null, fallo = SaltoFuente.fallo(null, hayRed()))
+    }
+    if (veredicto != com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen.Veredicto.REINTENTAR_HEVC) {
+        if (plazoAgotado && yaReintentada && !hasRenderedFirstFrame && memoria.enPrueba != null) {
+            android.util.Log.i(TAG_DOLBY_VISION, "por HEVC tampoco hay imagen (${memoria.enPrueba}): no se recuerda y sigue el salto de siempre")
+            memoria.descartar()
+        }
+        return false
+    }
+    val posicion = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+    android.util.Log.i(
+        TAG_DOLBY_VISION,
+        "sin imagen con el decodificador de Dolby Vision $decodificador ($clave, ${msConDatos.coerceAtLeast(0L) / 1000} s con datos " +
+            "cargados): se reintenta la misma fuente por HEVC desde ${posicion / 1000} s, sin saltar de fuente"
+    )
+    dvReintentadaPorHevc = url
+    memoria.probar(clave!!)
+    // El vigilante que no llama se para; el que llama termina solo. Al volver a abrir se ponen los dos en marcha.
+    if (desdeArranque) vigilanciaImagenJob?.cancel() else vigilanciaArranqueJob?.cancel()
+    scheduleDeferredPlayerReinitialize(fromPositionMs = posicion)
+    return true
+}
+
+/**
+ * Una fuente con vídeo cargado que no arranca y no da error se trata como una fuente que falla: se apunta en el
+ * registro de fallos y se salta a la siguiente con los topes de siempre; si no se puede saltar, se dice que falla
+ * para elegir otra, en vez de quedarse en «Iniciando transmisión…». Reloj real, no animaciones.
+ */
+internal fun PlayerRuntimeController.vigilarArranque(url: String) {
+    vigilanciaArranqueJob?.cancel()
+    dvDatosDesdeMs = 0L
+    vigilanciaArranqueJob = scope.launch {
+        val inicio = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(com.nuvio.tv.balootv.reproductor.ArranqueAtascado.SONDEO_MS)
+            if (currentStreamUrl != url) return@launch
+            val transcurrido = SystemClock.elapsedRealtime() - inicio
+            // Sin ExoPlayer (el otro motor, o reconstruyéndose) no hay nada que medir.
+            val player = _exoPlayer
+            if (player == null) {
+                if (transcurrido >= com.nuvio.tv.balootv.reproductor.ArranqueAtascado.TOPE_MS) return@launch
+                continue
+            }
+            val posicion = player.currentPosition.coerceAtLeast(0L)
+            val cargado = (player.bufferedPosition - posicion).coerceAtLeast(0L)
+            val pistas = player.currentTracks
+            // Con las pistas ya leídas y ninguna de vídeo, no hay imagen que esperar.
+            val sinVideo = !pistas.isEmpty && !pistas.containsType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+            if (dvDatosDesdeMs == 0L && cargado >= com.nuvio.tv.balootv.reproductor.DolbyVisionSinImagen.CARGADO_MIN_MS) {
+                dvDatosDesdeMs = SystemClock.elapsedRealtime()
+            }
+            if (!sinVideo && reintentarDolbyVisionPorHevc(url, plazoAgotado = false, desdeArranque = true)) return@launch
+            val veredicto = com.nuvio.tv.balootv.reproductor.ArranqueAtascado.evaluar(
+                transcurridoMs = transcurrido,
+                primeraImagen = hasRenderedFirstFrame || sinVideo,
+                cargadoMs = cargado,
+                hayError = _uiState.value.error != null || player.playerError != null,
+            )
+            when (veredicto) {
+                com.nuvio.tv.balootv.reproductor.ArranqueAtascado.Veredicto.ESPERAR -> continue
+                com.nuvio.tv.balootv.reproductor.ArranqueAtascado.Veredicto.DEJAR -> return@launch
+                com.nuvio.tv.balootv.reproductor.ArranqueAtascado.Veredicto.ATASCADO -> {
+                    atenderArranqueAtascado(transcurrido, cargado, posicion)
+                    return@launch
+                }
+            }
+        }
+    }
+}
+
+private fun PlayerRuntimeController.atenderArranqueAtascado(transcurridoMs: Long, cargadoMs: Long, posicionMs: Long) {
+    if (reintentarDolbyVisionPorHevc(currentStreamUrl, plazoAgotado = true, desdeArranque = true)) return
+    val nombre = _uiState.value.currentStreamName ?: streamName ?: currentFilename ?: "?"
+    val detalle = "no arranca a los ${transcurridoMs / 1000} s con ${cargadoMs / 1000} s cargados " +
+        "(posición ${posicionMs / 1000} s, imagen=$hasRenderedFirstFrame, vídeo=${currentVideoTrackCodecs ?: "?"} " +
+        "${currentVideoTrackWidth}x$currentVideoTrackHeight) · $nombre"
+    android.util.Log.w(TAG_SALTO, "ARRANQUE_ATASCADO: $detalle")
+    com.nuvio.tv.balootv.errores.RegistroFallos.anotar("ARRANQUE", detalle)
+    val saltado = intentarSaltoDeFuente(
+        mensajeError = com.nuvio.tv.balootv.errores.ErrorReproductor.FUENTE_FALLA,
+        motivo = "Esa fuente no arranca",
+    )
+    if (saltado) return
+    vigilanciaImagenJob?.cancel()
+    runCatching { _exoPlayer?.stop() }
+    cancelNextEpisodeAutoPlayOnFatalError()
+    _uiState.update {
+        it.copy(
+            error = com.nuvio.tv.balootv.errores.ErrorReproductor.FUENTE_FALLA,
+            avisoFuente = null,
+            showSwitchToMpvErrorAction = false,
+            showLoadingOverlay = false,
+            showPauseOverlay = false,
+            isBuffering = false,
+        )
+    }
+}
+
+internal fun PlayerRuntimeController.anotarPrimeraImagen() {
+    vigilanciaImagenJob?.cancel()
+    // El reintento por HEVC de un Dolby Vision que no daba imagen ha funcionado: se recuerda para ir directo la próxima vez.
+    val memoria = com.nuvio.tv.balootv.reproductor.MemoriaDolbyVision.deLaApp(context)
+    val enPrueba = memoria.enPrueba
+    val porHevc = decodificadorVideo?.let { !esDecodificadorDolbyVision(it) } == true
+    if (enPrueba != null && dvReintentadaPorHevc == currentStreamUrl && porHevc) {
+        val nueva = memoria.confirmar(enPrueba)
+        android.util.Log.i(TAG_DOLBY_VISION, "por HEVC sí hay imagen (${decodificadorVideo}): ${if (nueva) "se recuerda" else "ya se recordaba"} $enPrueba para ir directo por HEVC")
+    }
+    if (primeraImagenEnMs == 0L) primeraImagenEnMs = SystemClock.elapsedRealtime()
+    // La fuente ya da imagen: termina la tanda de pruebas y el minuto vuelve a contar desde el próximo salto.
+    primerSaltoEnMs = 0L
+}
+
+/** Al cambiar de episodio las fuentes fallidas y los saltos vuelven a cero. */
+internal fun PlayerRuntimeController.reiniciarSaltosDeFuente() {
+    fuentesFallidas.clear()
+    saltosFuente = 0
+    primerSaltoEnMs = 0L
+    serviciosCaidos.clear()
+    urlFalloCuenta = null
+    huboEnlacePreparando = false
+}
+
+/** Qué ha fallado en [error] del reproductor: la cuenta del servicio (401, 403…), la red o la fuente. */
+internal fun PlayerRuntimeController.falloDe(error: Throwable?): SaltoFuente.Fallo {
+    var c: Throwable? = error
+    var codigo: Int? = null
+    while (c != null && codigo == null) {
+        codigo = (c as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
+        c = c.cause
+    }
+    return SaltoFuente.fallo(codigo, hayRed())
+}
+
+internal fun PlayerRuntimeController.hayRed(): Boolean = runCatching {
+    val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+    val red = cm?.activeNetwork?.let(cm::getNetworkCapabilities)
+    red?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+}.getOrDefault(true)
+
+/**
+ * Sin internet no hay nada que reintentar ni otro motor que probar: se dice al momento, con el aviso de la app, en vez
+ * de esperar ~30 s a que el reproductor se rinda y enseñe la excepción (visto con «Continuar»).
+ * true si no hay red y ya se ha dicho; los enlaces locales (`127.0.0.1`) no necesitan red.
+ */
+internal fun PlayerRuntimeController.avisarSiNoHayRed(url: String = currentStreamUrl): Boolean {
+    if (PlayerMediaSourceFactory.isLoopbackUrl(url) || hayRed()) return false
+    android.util.Log.i(TAG_SALTO, "sin red: se avisa sin esperar al reproductor")
+    vigilanciaImagenJob?.cancel()
+    errorRetryJob?.cancel()
+    runCatching { _exoPlayer?.stop() }
+    cancelNextEpisodeAutoPlayOnFatalError()
+    _uiState.update {
+        it.copy(
+            error = com.nuvio.tv.balootv.errores.MensajesError.SIN_RED.texto,
+            avisoFuente = null,
+            showSwitchToMpvErrorAction = false,
+            showLoadingOverlay = false,
+            showPauseOverlay = false,
+            isBuffering = false,
+            playbackEnded = false,
+            postPlayMode = null,
+        )
+    }
+    return true
+}
+
+/**
+ * true si se encarga BalooTV (busca o prueba otra fuente); false para seguir con el error de siempre.
+ * Sin otra fuente buena, muestra [mensajeError] como el reproductor de siempre. [fallo] dice si fue la cuenta
+ * (se salta el servicio entero) o la red (no se salta).
+ */
+internal fun PlayerRuntimeController.intentarSaltoDeFuente(
+    mensajeError: String?,
+    motivo: String = "Esa fuente falla",
+    fallo: SaltoFuente.Fallo = SaltoFuente.Fallo.FUENTE,
+): Boolean {
+    if (saltoFuenteJob?.isActive == true) return true
+    val ahora = SystemClock.elapsedRealtime()
+    val enSesion = if (primeraImagenEnMs == 0L) 0L else ahora - primeraImagenEnMs
+    val probando = if (primerSaltoEnMs == 0L) 0L else ahora - primerSaltoEnMs
+    if (!SaltoFuente.debeSaltar(enSesion, saltosFuente, modoBalooTV, probando, fallo)) {
+        android.util.Log.i(TAG_SALTO, "no se salta: enSesion=${enSesion}ms saltos=$saltosFuente probando=${probando}ms fallo=$fallo modoBalooTV=$modoBalooTV")
+        return false
+    }
+    if (primerSaltoEnMs == 0L) primerSaltoEnMs = ahora
+    saltosFuente++
+    fuentesFallidas += currentStreamUrl
+    if (fallo == SaltoFuente.Fallo.CUENTA) urlFalloCuenta = currentStreamUrl
+    vigilanciaImagenJob?.cancel()
+    saltoFuenteJob = scope.launch {
+        val siguiente = buscarFuenteSiguiente()
+        val stream = siguiente?.candidato?.stream
+        android.util.Log.i(TAG_SALTO, "salto ${saltosFuente}: ${if (stream == null) "sin otra fuente" else LineasFuente.de(siguiente).principal}")
+        if (siguiente == null || stream == null) {
+            // Lo que suena no trae castellano y no hay otra: se para, que no siga sonando detrás del aviso.
+            if (motivo == MOTIVO_SIN_CASTELLANO) pauseForLifecycle()
+            _uiState.update {
+                it.copy(
+                    error = when {
+                        mensajeError == com.nuvio.tv.balootv.cuenta.BloqueoServicio.AVISO -> mensajeError
+                        huboEnlacePreparando -> com.nuvio.tv.balootv.cuenta.BloqueoServicio.PREPARANDO
+                        else -> mensajeError ?: com.nuvio.tv.balootv.errores.ErrorReproductor.SIN_OTRA_FUENTE
+                    },
+                    avisoFuente = null,
+                    showLoadingOverlay = false,
+                    showPauseOverlay = false
+                )
+            }
+            return@launch
+        }
+        val aviso = "$motivo. Probando la siguiente: " + LineasFuente.de(siguiente).principal
+        _uiState.update { it.copy(avisoFuente = aviso, error = null) }
+        switchToSourceStream(stream)
+        // El aviso se quita aparte: si el salto siguiera «activo» mientras se ve, el fallo del enlace nuevo (un vídeo
+        // de aviso llega en un segundo) se daba por atendido y la tele se quedaba en «Iniciando transmisión».
+        scope.launch {
+            delay(AVISO_MS)
+            _uiState.update { if (it.avisoFuente == aviso) it.copy(avisoFuente = null) else it }
+        }
+    }
+    return true
+}
+
+/**
+ * El enlace ha llevado a un vídeo de aviso de la fuente en vez de a la película: se salta ese enlace, como uno roto.
+ * AllDebrid bloquea fuente por fuente, así que los enlaces de otra fuente ya autorizada siguen valiendo. Si no queda
+ * nada, con el bloqueo se dice qué hacer.
+ */
+internal fun PlayerRuntimeController.atenderVideoDeAviso(aviso: com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso) {
+    android.util.Log.i(TAG_SALTO, "vídeo de aviso de la fuente: $aviso")
+    _exoPlayer?.stop()
+    if (aviso == com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.PREPARANDO) huboEnlacePreparando = true
+    val mensaje = when (aviso) {
+        com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.BLOQUEO -> com.nuvio.tv.balootv.cuenta.BloqueoServicio.AVISO
+        com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.PREPARANDO -> com.nuvio.tv.balootv.cuenta.BloqueoServicio.PREPARANDO
+        // Si antes uno «aún no estaba listo», reintentar es lo que sirve: se dice eso y no «elige otra».
+        com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.FALLO ->
+            if (huboEnlacePreparando) com.nuvio.tv.balootv.cuenta.BloqueoServicio.PREPARANDO
+            else com.nuvio.tv.balootv.errores.ErrorReproductor.FUENTE_FALLA
+    }
+    val saltado = intentarSaltoDeFuente(
+        mensajeError = mensaje,
+        motivo = when (aviso) {
+            com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.BLOQUEO -> "AllDebrid pide permiso"
+            com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.PREPARANDO -> "Ese enlace aún no está listo"
+            com.nuvio.tv.balootv.cuenta.BloqueoServicio.Aviso.FALLO -> "Esa fuente falla"
+        },
+        fallo = SaltoFuente.Fallo.FUENTE,
+    )
+    if (!saltado) {
+        vigilanciaImagenJob?.cancel()
+        _uiState.update {
+            it.copy(
+                error = mensaje,
+                avisoFuente = null,
+                showLoadingOverlay = false,
+                showPauseOverlay = false,
+            )
+        }
+    }
+}
+
+private suspend fun PlayerRuntimeController.buscarFuenteSiguiente(): Puntuado? {
+    val request = currentSourceStreamsRequestForBalooTV() ?: return null
+    val grupos: List<AddonStreams> = streamRepository.getCachedStreamsFromAllAddons(
+        request.type, request.videoId, request.season, request.episode
+    ) ?: withTimeoutOrNull(BUSQUEDA_MS) {
+        streamRepository.getStreamsFromAllAddons(request.type, request.videoId, request.season, request.episode)
+            .filterIsInstance<NetworkResult.Success<List<AddonStreams>>>()
+            .toList()
+            .lastOrNull()
+            ?.data
+    } ?: return null
+    val peticion = proveedorTitulosTmdb.repositorio.peticion(
+        imdbId = com.nuvio.tv.balootv.fuentes.TitulosTmdbRepositorio.idDe(contentId ?: request.videoId),
+        esSerie = request.season != null,
+        anio = year?.take(4)?.toIntOrNull(),
+        temporada = request.season,
+        episodio = request.episode
+    )
+    return withContext(Dispatchers.Default) {
+        val candidatos = grupos.flatMap { it.streams }.map(Candidato::desde)
+        urlFalloCuenta?.let { url -> SaltoFuente.servicioDe(candidatos, url)?.let { serviciosCaidos += it } }
+        urlFalloCuenta = null
+        SaltoFuente.siguiente(candidatos, peticion, fuentesFallidas.toSet(), serviciosCaidos.toSet())
+    }
+}
+
+/** Líneas del motor para el panel "Cambiar fuente" del reproductor (en cualquier modo de elegir fuente). */
+internal suspend fun PlayerRuntimeController.actualizarLineasFuente(enlaces: List<com.nuvio.tv.domain.model.Stream>) {
+    val request = currentSourceStreamsRequestForBalooTV() ?: return
+    val peticion = proveedorTitulosTmdb.repositorio.peticion(
+        imdbId = com.nuvio.tv.balootv.fuentes.TitulosTmdbRepositorio.idDe(contentId ?: request.videoId),
+        esSerie = request.season != null,
+        anio = year?.take(4)?.toIntOrNull(),
+        temporada = request.season,
+        episodio = request.episode
+    )
+    val lineas = withContext(Dispatchers.Default) {
+        val eleccion = com.nuvio.tv.balootv.fuentes.SelectorBalooTV.elegir(enlaces.map(Candidato::desde), peticion)
+        LineasFuente.de(eleccion, urlActual = currentStreamUrl)
+    }
+    _uiState.update { it.copy(lineasFuente = lineas) }
+}
+
+/**
+ * Lo comprobado se recuerda (regla común, sección 4): con las pistas de audio reales de lo que suena, se apunta por
+ * su huella si trae castellano de España (cuenta como seguro) o no (no se vuelve a ofrecer, como con «Esta no está en
+ * castellano»). Una vez por enlace y solo con los que eligió el motor como castellano (el anime y la versión original
+ * no pasan por [com.nuvio.tv.balootv.fuentes.RegistroIdioma]). Si no lo trae y era castellano seguro o probable, lo que
+ * la app elige sola, se salta a la siguiente segura como cuando un enlace falla.
+ */
+internal fun PlayerRuntimeController.comprobarAudioCastellano(pistas: List<TrackInfo>) {
+    if (pistas.isEmpty() || audioComprobadoDe == currentStreamUrl) return
+    val idioma = com.nuvio.tv.balootv.fuentes.RegistroIdioma.idioma(currentStreamUrl, currentFilename) ?: return
+    if (idioma !in COMPROBABLES) return
+    val huella = huellaFuente ?: return
+    audioComprobadoDe = currentStreamUrl
+    val veredicto = com.nuvio.tv.balootv.fuentes.ComprobacionAudio.veredicto(pistas.map { it.language to it.name })
+    android.util.Log.i(TAG_SALTO, "pistas de audio: ${pistas.map { "${it.language}/${it.name}" }} idioma=$idioma veredicto=$veredicto")
+    when (veredicto) {
+        true -> almacenListaNegra.confirmar(huella)
+        false -> {
+            almacenListaNegra.marcar(huella)
+            // Lo que la app puede elegir sola (seguro o probable, regla común, sección 4 bis) salta a la siguiente.
+            if (idioma in com.nuvio.tv.balootv.fuentes.SelectorBalooTV.CASTELLANO && modoBalooTV) {
+                // Los topes de saltos siguen valiendo (si las huellas no casaran, no se repite el mismo enlace sin fin);
+                // solo se cuenta como recién empezada, que la pista se lee cuando ya hay imagen.
+                primeraImagenEnMs = 0L
+                if (!intentarSaltoDeFuente(mensajeError = null, motivo = MOTIVO_SIN_CASTELLANO)) {
+                    pauseForLifecycle()
+                    _uiState.update {
+                        it.copy(error = com.nuvio.tv.balootv.errores.ErrorReproductor.SIN_OTRA_FUENTE, showLoadingOverlay = false)
+                    }
+                }
+            }
+        }
+        null -> Unit
+    }
+}
+
+private const val MOTIVO_SIN_CASTELLANO = "Esa fuente no trae castellano"
+
+private val COMPROBABLES = setOf(
+    com.nuvio.tv.balootv.fuentes.Idioma.CASTELLANO_SEGURO,
+    com.nuvio.tv.balootv.fuentes.Idioma.CASTELLANO_PROBABLE,
+    com.nuvio.tv.balootv.fuentes.Idioma.DUDOSO,
+)
+
+/** "Esta no está en castellano": se apunta en la lista negra y se salta a la siguiente buena. */
+internal fun PlayerRuntimeController.marcarNoCastellano() {
+    val actual = _uiState.value.lineasFuente?.firstOrNull { it.stream?.url == currentStreamUrl }?.stream
+    // Por la huella de lo que suena, aunque el panel aún no tenga las líneas; si no hay huella, por el enlace.
+    val huella = huellaFuente
+    if (huella != null) almacenListaNegra.marcar(huella) else if (actual != null) almacenListaNegra.marcar(Candidato.desde(actual))
+    _uiState.update { it.copy(showSourcesPanel = false, lineasFuente = null) }
+    saltosFuente = 0
+    primerSaltoEnMs = 0L
+    primeraImagenEnMs = 0L
+    if (!intentarSaltoDeFuente(mensajeError = null, motivo = "Apuntada como no castellano")) {
+        _uiState.update { it.copy(showSourcesPanel = true) }
+    }
+}
+
+/** ¿Es anime lo que se va a reproducir? Lo dice la ficha de TMDB (ya en caché casi siempre). */
+internal suspend fun PlayerRuntimeController.averiguarAnime(): Boolean {
+    val imdbId = com.nuvio.tv.balootv.fuentes.TitulosTmdbRepositorio.idDe(contentId ?: currentVideoId ?: return false)
+    if (!imdbId.startsWith("tt") && !imdbId.startsWith("tmdb:")) return false
+    return runCatching {
+        proveedorTitulosTmdb.repositorio.peticion(imdbId, esSerie = currentSeason != null, anio = null, temporada = null, episodio = null).anime
+    }.getOrDefault(false)
+}
