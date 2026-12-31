@@ -1,0 +1,43 @@
+package com.nuvio.tv.balootv.fuentes
+
+import com.nuvio.tv.balootv.cuenta.Servicio
+
+/**
+ * El nombre de una fuente en corto, para enseñarlo en una fila: el que trae su manifiesto (el que instaló el usuario,
+ * leído en el aparato; nunca uno escrito en el código), sin lo que solo dice el servicio o repite la app. Se quitan
+ * las marcas entre corchetes («[TB+]», «[RD]»), el «(2)» que pone la app a los nombres repetidos, y el nombre o la sigla
+ * de un servicio al final («· TorBox», «| AllDebrid», «RD»). Lo que se corta por largo lo hace la fila.
+ */
+object NombreFuente {
+
+    private val CORCHETES = Regex("""\s*\[[^\]]*]\s*""")
+    private val REPETIDO = Regex("""\s*\(\d+\)\s*$""")
+    private val SEPARADOR_FINAL = Regex("""[\s·|:\-–—+]+$""")
+    private val SEPARADOR_INICIAL = Regex("""^[\s·|:\-–—+]+""")
+
+    /** Como se enseña: con el nombre que le puso el usuario ([NombresPropios]) o, sin él, el suyo [corto]. */
+    fun visible(nombre: String?): String = NombresPropios.actual[nombre] ?: corto(nombre)
+
+    /** El nombre que le puso el usuario o, sin él, entero: donde dos fuentes no pueden llamarse igual (los filtros). */
+    fun visibleEntero(nombre: String): String = NombresPropios.actual[nombre] ?: nombre
+
+    fun corto(nombre: String?): String {
+        val original = nombre?.trim().orEmpty()
+        var t = original.replace(CORCHETES, " ").replace(REPETIDO, "").trim()
+        // El servicio al final, entre paréntesis o tras un separador: «Fuente (TorBox)», «Fuente · TB».
+        var cambio = true
+        while (cambio) {
+            cambio = false
+            for (s in Servicio.entries) {
+                for (marca in listOf(s.nombre, s.nombre.replace("-", ""), s.nombre.replace("-", " "), s.corto)) {
+                    val r = Regex("""(^|[\s·|:\-–—(])\(?${Regex.escape(marca)}\)?\+?$""", RegexOption.IGNORE_CASE)
+                    val m = r.find(t) ?: continue
+                    val resto = t.substring(0, m.range.first + m.groupValues[1].length).replace(SEPARADOR_FINAL, "").trim()
+                    if (resto.isNotEmpty()) { t = resto; cambio = true }
+                }
+            }
+        }
+        t = t.replace(SEPARADOR_FINAL, "").replace(SEPARADOR_INICIAL, "").replace(Regex("""\s+"""), " ").trim()
+        return t.ifEmpty { original }
+    }
+}
